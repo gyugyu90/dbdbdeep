@@ -145,6 +145,18 @@ public actor MongoDatabase {
         _ = try session.request("validate")
     }
 
+    public func executeAgentQuery(_ command: String) throws -> QueryResult {
+        guard let session, let statement = MongoQueryDocument.singleStatement(in: command) else {
+            throw DatabaseError("A MongoDB connection and one find query are required.")
+        }
+        return try session.request("agentFind", sql: statement.text)
+    }
+
+    public func agentCollections() throws -> QueryResult {
+        guard let session else { throw DatabaseError("Connect to MongoDB first.") }
+        return try session.request("agentCollections")
+    }
+
     public func schema() throws -> [SchemaTable] {
         guard let session else { throw DatabaseError("먼저 MongoDB에 연결해 주세요.") }
         return try session.request("schema").rows.compactMap { row in

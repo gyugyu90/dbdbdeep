@@ -105,6 +105,25 @@ Connections, bookmarks, and query drafts are saved locally. History and results 
 
 Console text also autosaves separately after a brief pause in typing, and reopens for each connection. Safety copies live in `~/Library/Application Support/DBDeep/ConsoleDrafts/`: `current.json`, `previous.json`, and up to 20 checkpoints in `History`. Checkpoints are kept about every five minutes of saved edits and before clearing a console. If the current file is damaged, the app tries the previous copy and checkpoints. Removing a connection keeps its console safety copy.
 
+## Query with an LLM
+
+The source build includes a local CLI and a [Codex skill](skills/dbdbdeep/SKILL.md). Install the skill by copying `skills/dbdbdeep` into `~/.codex/skills/`. Invoke `$dbdbdeep` in Codex to discover connections and run queries.
+
+```sh
+app=./build/dbdbdeep.app/Contents/MacOS/dbdbdeep
+"$app" agent connections
+"$app" agent schema demo
+"$app" agent query demo <<'SQL'
+SELECT id, name FROM customers ORDER BY id LIMIT 3;
+SQL
+```
+
+`demo` is an isolated SQLite sample. For a remote database, edit its saved connection in the app, enable **Allow local LLM queries**, and save. Use a database account with grants scoped to your work. The CLI uses Keychain credentials and opens its own session. Oracle supports `SELECT` in a read-only transaction. MongoDB supports `find` and `findOne` queries.
+
+Use `agent write <connection-id>` to submit one Oracle `INSERT`, `UPDATE`, or `DELETE`, or a MongoDB JSON command for one of those operations. dbdbdeep shows the target and exact command in a confirmation window before running it. Oracle writes are committed after execution. MongoDB applies writes immediately.
+
+The CLI returns JSON with up to 100 rows or documents and a 256 KiB output limit. Query results are visible to the calling LLM.
+
 ## Make it yours
 
 Choose **View → Appearance → Use System Setting**, **Light**, or **Dark**. The default follows macOS, and your choice is remembered. Dark mode gives the mascot and Dock icon little pink devil horns.

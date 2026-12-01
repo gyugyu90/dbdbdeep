@@ -89,6 +89,10 @@ public final class OracleBridge {
     }
 
     static String execute(Connection connection, String sql, int rowLimit) throws SQLException, IOException {
+        return execute(connection, sql, rowLimit, 60);
+    }
+
+    private static String execute(Connection connection, String sql, int rowLimit, int timeout) throws SQLException, IOException {
         long start = System.nanoTime();
         StringBuilder columns = new StringBuilder("[");
         StringBuilder columnMetadata = new StringBuilder("[");
@@ -96,7 +100,7 @@ public final class OracleBridge {
         int affected = 0;
         boolean truncated = false;
         try (Statement statement = connection.createStatement()) {
-            statement.setQueryTimeout(60);
+            statement.setQueryTimeout(timeout);
             statement.setFetchSize(100);
             if (statement.execute(normalize(sql))) {
                 try (ResultSet rs = statement.getResultSet()) {
@@ -138,6 +142,20 @@ public final class OracleBridge {
         return "{\"columns\":" + columns.append(']') + ",\"columnMetadata\":" + columnMetadata.append(']') + ",\"rows\":" + rows.append(']') +
             ",\"affected\":" + affected + ",\"elapsed\":" + (System.nanoTime() - start) / 1e9 +
             ",\"truncated\":" + truncated + ",\"message\":\"Query completed\"}";
+    }
+
+    static String agentSelect(Connection connection, String sql) throws SQLException, IOException {
+        if (!isSelectQuery(sql)) throw new SQLException("Enter one SELECT statement.");
+        connection.rollback();
+        try {
+            try (Statement guard = connection.createStatement()) {
+                guard.setQueryTimeout(15);
+                guard.execute("SET TRANSACTION READ ONLY");
+            }
+            return execute(connection, sql, 100, 15);
+        } finally {
+            connection.rollback();
+        }
     }
 
     private static String empty(String message) {
@@ -348,13 +366,15 @@ public final class OracleBridge {
                         case "rollback": connection.rollback(); send(empty("Changes rolled back")); break;
                         case "close": return;
                         case "schema": send(execute(connection, sql, 100000)); break;
+                        case "agentSelect": send(agentSelect(connection, sql)); break;
                         case "exportCSV": {
                             Path path = Path.of(read());
                             ExportResult result = exportCSV(connection, sql, path, rows -> send("{\"exportProgress\":" + rows + "}"));
                             send("{\"exportComplete\":{\"rows\":" + result.rows() + ",\"bytes\":" + result.bytes() + ",\"elapsed\":" + result.elapsed() + "}}");
                             break;
                         }
-                        default: send(execute(connection, sql, 1000));
+                        case "execute": send(execute(connection, sql, 1000)); break;
+                        default: throw new IllegalArgumentException("Unknown Oracle bridge action.");
                     }
                 } catch (Exception error) {
                     send(failure(error, "session"));

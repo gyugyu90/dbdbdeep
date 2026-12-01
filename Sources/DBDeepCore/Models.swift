@@ -17,6 +17,7 @@ public struct DBConnection: Identifiable, Codable, Hashable, Sendable {
     public var mongoTLS: Bool
     public var mongoSRV: Bool
     public var mongoReplicaSet: String
+    public var allowsAgentQueries = false
 
     public init(id: UUID = UUID(), name: String, kind: Kind = .oracle, host: String = "localhost", port: Int = 1521, service: String = "FREEPDB1", username: String = "", usesSID: Bool = false, color: String = "lavender", usesBundledInternationalization: Bool = true, additionalJARs: [String] = [], mongoAuthSource: String = "", mongoTLS: Bool = false, mongoSRV: Bool = false, mongoReplicaSet: String = "") {
         self.id = id; self.name = name; self.kind = kind; self.host = host
@@ -27,7 +28,7 @@ public struct DBConnection: Identifiable, Codable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, host, port, service, username, usesSID, color, usesBundledInternationalization, additionalJARs, mongoAuthSource, mongoTLS, mongoSRV, mongoReplicaSet
+        case id, name, kind, host, port, service, username, usesSID, color, usesBundledInternationalization, additionalJARs, mongoAuthSource, mongoTLS, mongoSRV, mongoReplicaSet, allowsAgentQueries
     }
 
     public init(from decoder: Decoder) throws {
@@ -47,6 +48,7 @@ public struct DBConnection: Identifiable, Codable, Hashable, Sendable {
         mongoTLS = try values.decodeIfPresent(Bool.self, forKey: .mongoTLS) ?? false
         mongoSRV = try values.decodeIfPresent(Bool.self, forKey: .mongoSRV) ?? false
         mongoReplicaSet = try values.decodeIfPresent(String.self, forKey: .mongoReplicaSet) ?? ""
+        allowsAgentQueries = try values.decodeIfPresent(Bool.self, forKey: .allowsAgentQueries) ?? false
     }
 
     public var subtitle: String { kind == .sample ? "SQLite · local playground" : "\(host):\(port) / \(service)" }

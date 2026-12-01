@@ -65,11 +65,15 @@ public final class MongoBridge {
     }
 
     private static Document collect(MongoIterable<BsonDocument> iterable) {
+        return collect(iterable, ROW_LIMIT);
+    }
+
+    private static Document collect(MongoIterable<BsonDocument> iterable, int rowLimit) {
         List<BsonDocument> documents = new ArrayList<>();
         boolean truncated = false;
         long characters = 0;
         try (MongoCursor<BsonDocument> cursor = iterable.iterator()) {
-            while (documents.size() < ROW_LIMIT && cursor.hasNext()) {
+            while (documents.size() < rowLimit && cursor.hasNext()) {
                 BsonDocument document = cursor.next();
                 long size = document.toJson(documentJSON).length();
                 if (!documents.isEmpty() && characters + size > 16_000_000) { truncated = true; break; }
@@ -89,8 +93,19 @@ public final class MongoBridge {
     }
 
     private static Document execute(MongoDatabase database, String json) {
+        return execute(database, MongoShellQuery.command(json), ROW_LIMIT, 60000);
+    }
+
+    static Document agentFind(String text) {
+        Document command = MongoShellQuery.command(text);
+        if (command.isEmpty() || !command.keySet().iterator().next().equals("find") || !(command.get("find") instanceof String)) {
+            throw new IllegalArgumentException("Use one find or findOne query.");
+        }
+        return command;
+    }
+
+    private static Document execute(MongoDatabase database, Document command, int rowLimit, long defaultTimeout) {
         long start = System.nanoTime();
-        Document command = MongoShellQuery.command(json);
         if (command.isEmpty()) throw new IllegalArgumentException("Enter one MongoDB command as a JSON object.");
         Document response;
         String operation = command.keySet().iterator().next();
@@ -100,13 +115,13 @@ public final class MongoBridge {
             if (limit < 0) throw new IllegalArgumentException("limit must be zero or positive.");
             FindIterable<BsonDocument> find = database.getCollection(command.getString("find"), BsonDocument.class)
                 .find(command.get("filter", new Document()))
-                .limit(limit == 0 ? ROW_LIMIT + 1 : Math.min(limit, ROW_LIMIT + 1))
-                .maxTime(((Number) command.getOrDefault("maxTimeMS", 60000)).longValue(), TimeUnit.MILLISECONDS);
+                .limit(limit == 0 ? rowLimit + 1 : Math.min(limit, rowLimit + 1))
+                .maxTime(((Number) command.getOrDefault("maxTimeMS", defaultTimeout)).longValue(), TimeUnit.MILLISECONDS);
             if (command.containsKey("projection")) find.projection(command.get("projection", Document.class));
             if (command.containsKey("sort")) find.sort(command.get("sort", Document.class));
             if (command.containsKey("skip")) find.skip(((Number) command.get("skip")).intValue());
             if (command.containsKey("batchSize")) find.batchSize(((Number) command.get("batchSize")).intValue());
-            response = collect(find);
+            response = collect(find, rowLimit);
         } else if (operation.equals("aggregate") && command.get("aggregate") instanceof String) {
             allowed(command, "aggregate", "pipeline", "cursor", "allowDiskUse", "maxTimeMS");
             AggregateIterable<BsonDocument> aggregate = database.getCollection(command.getString("aggregate"), BsonDocument.class)
@@ -141,6 +156,14 @@ public final class MongoBridge {
         }
         rows.sort(Comparator.comparing(row -> row.get(0)));
         return result("Collections loaded").append("columns", List.of("name")).append("rows", rows);
+    }
+
+    private static Document agentCollections(MongoDatabase database) {
+        List<List<String>> rows = new ArrayList<>();
+        try (MongoCursor<String> cursor = database.listCollectionNames().maxTime(15, TimeUnit.SECONDS).iterator()) {
+            while (rows.size() < 100 && cursor.hasNext()) rows.add(List.of(cursor.next()));
+            return result("Collections loaded").append("columns", List.of("name")).append("rows", rows).append("truncated", cursor.hasNext());
+        }
     }
 
     private static void inspectFields(BsonDocument document, String prefix, int depth, Map<String, SortedSet<String>> fields) {
@@ -197,6 +220,13 @@ public final class MongoBridge {
 
     private static void selfTest() {
         MongoShellQuery.selfTest();
+        if (!agentFind("db.customers.findOne({})").containsKey("find")) throw new AssertionError("Agent find");
+        for (String text : List.of("{\"delete\":\"customers\",\"deletes\":[]}", "db.runCommand({drop:'customers'})", "{\"aggregate\":\"customers\",\"pipeline\":[]}")) {
+            try {
+                agentFind(text);
+                throw new AssertionError("Agent accepted a non-find command");
+            } catch (IllegalArgumentException expected) {}
+        }
         Document config = new Document("uri", "mongodb://localhost:27017/?tls=false").append("username", "app")
             .append("password", "s:e@cret").append("authSource", "admin");
         MongoClientSettings settings = settings(config);
@@ -247,6 +277,13 @@ public final class MongoBridge {
                 try {
                     switch (action) {
                         case "execute": send(execute(database, text)); break;
+                        case "agentFind": {
+                            Document command = agentFind(text);
+                            command.put("maxTimeMS", 15000);
+                            send(execute(database, command, 100, 15000));
+                            break;
+                        }
+                        case "agentCollections": send(agentCollections(database)); break;
                         case "schema": send(schema(database)); break;
                         case "fields": send(fields(database, text)); break;
                         case "validate": database.runCommand(new Document("ping", 1)); send(result("Connection valid")); break;

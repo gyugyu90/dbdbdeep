@@ -6,6 +6,13 @@ public struct SQLStatement: Equatable, Sendable {
 }
 
 public enum SQLStatementLocator {
+    public static func writeStatement(in sql: String) -> SQLStatement? {
+        guard !sql.contains("\0"), let statement = singleStatement(in: sql),
+              let operation = tokenize(statement.text).first?.word,
+              ["INSERT", "UPDATE", "DELETE"].contains(operation) else { return nil }
+        return statement
+    }
+
     public static func selectStatement(in sql: String) -> SQLStatement? {
         guard !sql.contains("\0"), let statement = singleStatement(in: sql) else { return nil }
         let tokens = tokenize(statement.text)

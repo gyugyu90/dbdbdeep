@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+run_app() {
+    executable="$1/Contents/MacOS/dbdbdeep"
+    [ -x "$executable" ] || return 1
+    version=$(/usr/libexec/PlistBuddy -c 'Print :DBDeepAgentProtocolVersion' "$1/Contents/Info.plist" 2>/dev/null) || return 1
+    if [ "${2:-}" = write ]; then
+        [ "$version" = 2 ] || return 1
+    else
+        [ "$version" = 1 ] || [ "$version" = 2 ] || return 1
+    fi
+    shift
+    exec "$executable" agent "$@"
+}
+
+if [ -n "${DBDBDEEP_APP:-}" ]; then
+    run_app "$DBDBDEEP_APP" "$@" || :
+else
+    directory=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
+    run_app "$directory/../../../build/dbdbdeep.app" "$@" ||
+        run_app /Applications/dbdbdeep.app "$@" || :
+fi
+echo "No app with the dbdbdeep agent CLI found. Build dbdbdeep or set DBDBDEEP_APP to its .app bundle." >&2
+exit 1

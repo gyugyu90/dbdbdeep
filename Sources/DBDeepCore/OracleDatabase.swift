@@ -164,6 +164,13 @@ public actor OracleDatabase {
         _ = try session.request("validate")
     }
 
+    public func executeAgentQuery(_ sql: String) throws -> QueryResult {
+        guard let session, let statement = SQLStatementLocator.selectStatement(in: sql) else {
+            throw DatabaseError("An Oracle connection and one SELECT statement are required.")
+        }
+        return try session.request("agentSelect", sql: statement.text)
+    }
+
     public func commit() throws -> QueryResult {
         guard let session else { throw DatabaseError("연결된 세션이 없습니다.") }
         return try session.request("commit")

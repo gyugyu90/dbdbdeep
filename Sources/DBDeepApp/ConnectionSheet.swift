@@ -27,6 +27,7 @@ struct ConnectionSheet: View {
     @State private var additionalJARs: [String]
     @State private var showLibraries = true
     @State private var showPasswordInfo = false
+    @State private var allowsAgentQueries: Bool
     @State private var id: UUID
 
     init(connection: DBConnection?) {
@@ -46,13 +47,16 @@ struct ConnectionSheet: View {
         _color = State(initialValue: connection?.color ?? "lavender")
         _usesBundledInternationalization = State(initialValue: connection?.usesBundledInternationalization ?? true)
         _additionalJARs = State(initialValue: connection?.additionalJARs ?? [])
+        _allowsAgentQueries = State(initialValue: connection?.allowsAgentQueries ?? false)
     }
 
     private var valid: Bool {
         (kind != .mongodb || mongoConnectionString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) && profile.configurationError == nil && (!profile.needsPassword || !password.isEmpty || connection != nil)
     }
     private var profile: DBConnection {
-        DBConnection(id: id, name: name.trimmingCharacters(in: .whitespacesAndNewlines), kind: kind, host: host.trimmingCharacters(in: .whitespacesAndNewlines), port: Int(port) ?? 0, service: service.trimmingCharacters(in: .whitespacesAndNewlines), username: username.trimmingCharacters(in: .whitespacesAndNewlines), usesSID: usesSID, color: color, usesBundledInternationalization: usesBundledInternationalization, additionalJARs: additionalJARs, mongoAuthSource: mongoAuthSource.trimmingCharacters(in: .whitespacesAndNewlines), mongoTLS: mongoTLS, mongoSRV: mongoSRV, mongoReplicaSet: mongoReplicaSet.trimmingCharacters(in: .whitespacesAndNewlines))
+        var profile = DBConnection(id: id, name: name.trimmingCharacters(in: .whitespacesAndNewlines), kind: kind, host: host.trimmingCharacters(in: .whitespacesAndNewlines), port: Int(port) ?? 0, service: service.trimmingCharacters(in: .whitespacesAndNewlines), username: username.trimmingCharacters(in: .whitespacesAndNewlines), usesSID: usesSID, color: color, usesBundledInternationalization: usesBundledInternationalization, additionalJARs: additionalJARs, mongoAuthSource: mongoAuthSource.trimmingCharacters(in: .whitespacesAndNewlines), mongoTLS: mongoTLS, mongoSRV: mongoSRV, mongoReplicaSet: mongoReplicaSet.trimmingCharacters(in: .whitespacesAndNewlines))
+        profile.allowsAgentQueries = allowsAgentQueries
+        return profile
     }
 
     var body: some View {
@@ -128,6 +132,11 @@ struct ConnectionSheet: View {
                         HStack(alignment: .top, spacing: 14) {
                             formField("Username") { TextField(kind == .mongodb ? "Optional" : "Your Oracle user", text: $username) }
                             formField("Password", info: kind == .mongodb ? "Your password stays in macOS Keychain.\n\nMongoDB writes are applied immediately." : "Your password stays in macOS Keychain.\n\nDML uses manual commit. Oracle DDL commits automatically.") { SecureField(connection == nil ? "Your password" : "Leave blank to keep saved", text: $password) }
+                        }
+                        Toggle("Allow local LLM queries", isOn: $allowsAgentQueries).toggleStyle(.checkbox)
+                        if allowsAgentQueries {
+                            Text("The local CLI can return query results to an LLM. Each write requires your approval in dbdbdeep.")
+                                .font(.system(size: 10)).foregroundStyle(Theme.secondary)
                         }
                         VStack(alignment: .leading, spacing: 9) {
                             Text("A little color").font(.system(size: 11, weight: .medium))

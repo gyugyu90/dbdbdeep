@@ -1,6 +1,20 @@
 import Foundation
 
 public enum MongoQueryDocument {
+    public static func writeStatement(in text: String) -> SQLStatement? {
+        guard let statement = singleStatement(in: text),
+              let fields = try? JSONSerialization.jsonObject(with: Data(statement.text.utf8)) as? [String: Any] else { return nil }
+        let operations = ["insert": "documents", "update": "updates", "delete": "deletes"]
+        for (operation, items) in operations {
+            guard statement.text.range(of: #"^\{\s*""# + operation + #""\s*:"#, options: .regularExpression) != nil,
+                  Set(fields.keys).isSubset(of: [operation, items, "ordered"]),
+                  let collection = fields[operation] as? String, !collection.isEmpty,
+                  let entries = fields[items] as? [[String: Any]], !entries.isEmpty else { continue }
+            return statement
+        }
+        return nil
+    }
+
     public static func statements(in text: String) -> [SQLStatement] {
         let scanner = MongoQueryScanner(text)
         let source = text as NSString

@@ -1,6 +1,18 @@
 import SwiftUI
 
 @main
+enum DBDeepEntryPoint {
+    @MainActor
+    static func main() {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.first == "agent" {
+            Task { exit(await AgentCLI.run(Array(arguments.dropFirst()))) }
+            dispatchMain()
+        }
+        DBDeepApp.main()
+    }
+}
+
 struct DBDeepApp: App {
     @StateObject private var store = AppStore()
     @StateObject private var commandKeyboard = CommandKeyboard()

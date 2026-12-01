@@ -1,4 +1,5 @@
 import java.sql.*;
+import java.util.*;
 
 public final class OracleResultMetadataSelfTest {
     public static void main(String[] args) throws Exception {
@@ -34,6 +35,24 @@ public final class OracleResultMetadataSelfTest {
         if (!result.contains(expected)) throw new AssertionError("Missing result column types: " + result);
         if (!result.contains("\"columns\":[\"ALIAS_1\",\"ALIAS_2\",\"ALIAS_3\",\"ALIAS_4\",\"ALIAS_5\",\"ALIAS_6\"]")) throw new AssertionError("Column labels changed");
         if (!result.contains("\"rows\":[]")) throw new AssertionError("Empty result changed");
+        List<String> actions = new ArrayList<>();
+        Statement agentStatement = OracleExportSelfTest.proxy(Statement.class, (p, m, values) -> {
+            if (m.getName().equals("execute")) {
+                String sql = (String) values[0];
+                actions.add(sql);
+                return !sql.equals("SET TRANSACTION READ ONLY");
+            }
+            return m.invoke(statement, values);
+        });
+        Connection agentSession = OracleExportSelfTest.proxy(Connection.class, (p, m, values) -> switch (m.getName()) {
+            case "createStatement" -> agentStatement;
+            case "rollback" -> { actions.add("rollback"); yield null; }
+            default -> throw new AssertionError(m.getName());
+        });
+        OracleBridge.agentSelect(agentSession, "SELECT * FROM fixture");
+        if (!actions.equals(List.of("rollback", "SET TRANSACTION READ ONLY", "SELECT * FROM fixture", "rollback"))) {
+            throw new AssertionError("Agent SELECT must run in a read-only transaction");
+        }
         System.out.println("Oracle result column types and empty-result metadata passed.");
     }
 }

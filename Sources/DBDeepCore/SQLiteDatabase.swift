@@ -18,6 +18,31 @@ public actor SQLiteDatabase {
 
     deinit { if let handle { sqlite3_close_v2(handle) } }
 
+    public func executeAgentQuery(_ sql: String) throws -> QueryResult {
+        guard let db = handle, let statement = SQLStatementLocator.selectStatement(in: sql) else {
+            throw DatabaseError("Enter one SELECT statement.")
+        }
+        let status = sqlite3_set_authorizer(db, { _, action, _, _, _, _ in
+            switch action {
+            case SQLITE_SELECT, SQLITE_READ, SQLITE_FUNCTION, SQLITE_RECURSIVE: return SQLITE_OK
+            default: return SQLITE_DENY
+            }
+        }, nil)
+        guard status == SQLITE_OK else { throw DatabaseError("Could not configure SQLite query restrictions.") }
+        var deadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
+        return try withUnsafeMutablePointer(to: &deadline) { deadlinePointer in
+            sqlite3_progress_handler(db, 1000, { context in
+                guard let context else { return 1 }
+                return DispatchTime.now().uptimeNanoseconds >= context.assumingMemoryBound(to: UInt64.self).pointee ? 1 : 0
+            }, deadlinePointer)
+            defer {
+                sqlite3_progress_handler(db, 0, nil, nil)
+                sqlite3_set_authorizer(db, nil, nil)
+            }
+            return try execute(statement.text, rowLimit: 100)
+        }
+    }
+
     public func execute(_ sql: String, rowLimit: Int = 1000) throws -> QueryResult {
         guard let db = handle else { throw DatabaseError("Database is closed.") }
         let start = Date()
