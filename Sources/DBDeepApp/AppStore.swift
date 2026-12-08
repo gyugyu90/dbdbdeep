@@ -18,11 +18,14 @@ final class AppStore: ObservableObject {
         didSet { cachedCursorTarget = nil; cachedBookmarkKey = nil }
     }
     @Published private(set) var editorFocusRequest: SQLEditorFocus?
+    let agentConsoleAppends = PassthroughSubject<(connectionID: UUID, text: String), Never>()
     @Published var tables: [SchemaTable] = []
     @Published var results: [UUID: QueryResult] = [:]
     @Published var connectedIDs: Set<UUID> = []
     @Published var isBusy = false
     @Published private(set) var isRunningQuery = false
+    @Published private(set) var isCancellingQuery = false
+    @Published private var queryTask: Task<QueryResult, Error>?
     @Published private(set) var isExporting = false
     @Published private(set) var exportedRows = 0
     @Published var error: String?
@@ -55,6 +58,7 @@ final class AppStore: ObservableObject {
     private var workspaceLoadError: String?
     private var drafts: [String: String] = [:]
     private var persistWork: DispatchWorkItem?
+    private var agentConsoleAppendWaitingForEdit = false
     private var schemaByConnection: [UUID: [SchemaTable]] = [:]
     private var resultQueries: [UUID: (resultID: UUID, sql: String, isSelect: Bool)] = [:]
     private var cachedStatements: [SQLStatement]?
@@ -71,6 +75,7 @@ final class AppStore: ObservableObject {
         guard !isBusy, let connection, let result, let source = resultQueries[connection.id] else { return false }
         return source.resultID == result.id
     }
+    var canCancelQuery: Bool { queryTask != nil && !isCancellingQuery }
     var canExportFetchedRows: Bool { !isBusy && result?.columns.isEmpty == false }
     var canExportAllQueryRows: Bool {
         guard canExportFetchedRows, let connection, connection.kind != .mongodb, let result,
@@ -145,7 +150,7 @@ final class AppStore: ObservableObject {
                 let id = connection.id.uuidString
                 guard let saved = consoleDrafts[id] else { continue }
                 if let date = state.draftUpdatedAt?[id], date > saved.updatedAt, let text = drafts[id] {
-                    consoleDrafts[id] = ConsoleDraft(connectionName: connection.name, query: text, updatedAt: date)
+                    consoleDrafts[id] = ConsoleDraft(connectionName: connection.name, query: text, updatedAt: date, lastAgentAppendID: saved.lastAgentAppendID)
                 } else { drafts[id] = saved.query }
             }
             selectedID = state.selectedConnection ?? connections.first?.id
@@ -167,6 +172,7 @@ final class AppStore: ObservableObject {
     var defaultQuery: String { WorkspaceDefaults.query(for: connection?.kind) }
 
     func start() async {
+        importAgentConsoleQueries()
         guard let connection, connection.kind == .sample else { return }
         await connect(connection)
         if isConnected && query == Self.sampleQuery { await run() }
@@ -338,22 +344,45 @@ final class AppStore: ObservableObject {
         await execute(source.sql, on: connection)
     }
 
+    func cancelQuery() {
+        guard canCancelQuery, let queryTask else { return }
+        isCancellingQuery = true
+        status = "Cancelling query…"
+        queryTask.cancel()
+    }
+
     private func execute(_ sql: String, on connection: DBConnection) async {
         isBusy = true; isRunningQuery = true; error = nil
-        defer { isRunningQuery = false; isBusy = false }
+        defer { isCancellingQuery = false; isRunningQuery = false; isBusy = false }
         guard await prepareConnectionForQuery(connection) else { return }
         status = "A little query in progress…"
+        let task = Task { try await sessions.execute(sql, on: connection) }
+        queryTask = task
+        let outcome = await task.result
+        let cancellationRequested = isCancellingQuery
+        queryTask = nil
+        isCancellingQuery = false
         do {
-            let output = try await sessions.execute(sql, on: connection)
+            let output = try outcome.get()
             results[connection.id] = output
             resultQueries[connection.id] = (output.id, sql, connection.kind != .mongodb && SQLStatementLocator.selectStatement(in: sql) != nil)
             history.insert((sql, Date()), at: 0)
             history = Array(history.prefix(50))
             status = output.message
             do { try await loadSchema(connection) }
-            catch { status += " · schema refresh unavailable" }
+            catch {
+                if cancellationRequested, connection.kind == .mongodb { await invalidateSession(connection, preserveResult: true) }
+                status += " · schema refresh unavailable"
+            }
             results[connection.id] = output.withColumnMetadata(sql: sql, tables: schemaByConnection[connection.id] ?? [], kind: connection.kind, defaultSchema: connection.username)
             persist()
+        } catch is CancellationError {
+            status = "Query cancelled"
+        } catch QueryInterruption.sqliteTransactionRolledBack {
+            status = "Query cancelled · SQLite rolled back the open transaction"
+        } catch QueryInterruption.mongoSessionClosed {
+            await invalidateSession(connection, preserveResult: true)
+            status = "MongoDB request stopped · verify any writes before retrying"
         } catch {
             if connection.kind != .sample && sessions.contains(connection) {
                 do { try await sessions.validate(connection) }
@@ -529,9 +558,70 @@ final class AppStore: ObservableObject {
     func queryChanged() {
         if let selectedID { drafts[selectedID.uuidString] = query }
         persistWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.persist() }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.agentConsoleAppendWaitingForEdit { self.importAgentConsoleQueries() }
+            self.persist()
+        }
         persistWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    func importAgentConsoleQueries() {
+        guard workspaceLoadError == nil, consoleLoadError == nil else { return }
+        let inbox = AgentConsoleInbox(workspace: directory)
+        agentConsoleAppendWaitingForEdit = false
+        var blockedConnections: Set<UUID> = []
+        do {
+            for file in try inbox.pendingFiles() {
+                let request = try inbox.read(file)
+                let target = connections.first { connection in
+                    if let id = request.connectionID { return connection.id == id && connection.allowsAgentQueries }
+                    return connection.kind == .sample
+                }
+                guard let target else {
+                    if !isBusy { status = "Agent query pending · its connection is unavailable" }
+                    continue
+                }
+                guard !blockedConnections.contains(target.id) else { continue }
+                let id = target.id.uuidString
+                if consoleDrafts[id]?.lastAgentAppendID == request.id {
+                    try inbox.complete(file)
+                    continue
+                }
+                let isSelected = selectedID == target.id
+                let existing = isSelected ? query : drafts[id] ?? WorkspaceDefaults.query(for: target.kind)
+                guard let append = QueryLanguage(target.kind).appendingStatement(request.query, to: existing) else {
+                    blockedConnections.insert(target.id)
+                    agentConsoleAppendWaitingForEdit = true
+                    if !isBusy { status = "Agent query pending · finish the draft in \(target.name)" }
+                    continue
+                }
+                let prefix = (append.sql as NSString).substring(to: append.range.location)
+                let updated = prefix + request.query
+                guard SQLLineIndex(updated).count <= SQLLineIndex.maximumLines else {
+                    blockedConnections.insert(target.id)
+                    agentConsoleAppendWaitingForEdit = true
+                    if !isBusy { status = "Agent query pending · console line limit in \(target.name)" }
+                    continue
+                }
+
+                updateConsoleDrafts()
+                var snapshot = consoleDrafts
+                snapshot[id] = ConsoleDraft(connectionName: target.name, query: updated, lastAgentAppendID: request.id)
+                try consoleQueue.sync { try consoleFiles.save(snapshot) }
+                consoleDrafts = snapshot
+                drafts[id] = updated
+                if isSelected {
+                    agentConsoleAppends.send((target.id, updated))
+                    query = updated
+                }
+                if !isBusy { status = "Agent query appended · \(target.name)" }
+                try inbox.complete(file)
+            }
+        } catch {
+            if !isBusy { status = "Could not import a queued agent query · the request is saved" }
+        }
     }
 
     private func updateConsoleDrafts() {
@@ -540,7 +630,7 @@ final class AppStore: ObservableObject {
             let id = connection.id.uuidString
             guard let text = drafts[id] else { continue }
             if consoleDrafts[id]?.query != text || consoleDrafts[id]?.connectionName != connection.name {
-                consoleDrafts[id] = ConsoleDraft(connectionName: connection.name, query: text)
+                consoleDrafts[id] = ConsoleDraft(connectionName: connection.name, query: text, lastAgentAppendID: consoleDrafts[id]?.lastAgentAppendID)
             }
         }
     }

@@ -1,6 +1,26 @@
 import Foundation
 import CSQLite
 
+private final class SQLiteQueryInterrupt: @unchecked Sendable {
+    private let handle: OpaquePointer
+    private let lock = NSLock()
+    private var finished = false
+
+    init(_ handle: OpaquePointer) { self.handle = handle }
+
+    func interrupt() {
+        lock.lock()
+        defer { lock.unlock() }
+        if !finished { sqlite3_interrupt(handle) }
+    }
+
+    func finish() {
+        lock.lock()
+        defer { lock.unlock() }
+        finished = true
+    }
+}
+
 public actor SQLiteDatabase {
     private var handle: OpaquePointer?
     public init(path: String) throws {
@@ -44,6 +64,25 @@ public actor SQLiteDatabase {
     }
 
     public func execute(_ sql: String, rowLimit: Int = 1000) throws -> QueryResult {
+        try execute(sql, rowLimit: rowLimit, cancellable: false)
+    }
+
+    public func executeCancellable(_ sql: String, rowLimit: Int = 1000) async throws -> QueryResult {
+        guard let db = handle else { throw DatabaseError("Database is closed.") }
+        let interruption = SQLiteQueryInterrupt(db)
+        return try await withTaskCancellationHandler {
+            sqlite3_progress_handler(db, 1000, { _ in Task.isCancelled ? 1 : 0 }, nil)
+            defer {
+                interruption.finish()
+                sqlite3_progress_handler(db, 0, nil, nil)
+            }
+            return try execute(sql, rowLimit: rowLimit, cancellable: true)
+        } onCancel: {
+            interruption.interrupt()
+        }
+    }
+
+    private func execute(_ sql: String, rowLimit: Int, cancellable: Bool) throws -> QueryResult {
         guard let db = handle else { throw DatabaseError("Database is closed.") }
         let start = Date()
         var result = QueryResult()
@@ -52,10 +91,12 @@ public actor SQLiteDatabase {
         try sql.withCString { base in
             var cursor: UnsafePointer<CChar>? = base
             while let current = cursor, current.pointee != 0 {
+                if cancellable { try Task.checkCancellation() }
+                let inTransaction = sqlite3_get_autocommit(db) == 0
                 var statement: OpaquePointer?
                 var tail: UnsafePointer<CChar>?
                 let prepared = sqlite3_prepare_v2(db, current, -1, &statement, &tail)
-                guard prepared == SQLITE_OK else { throw DatabaseError(String(cString: sqlite3_errmsg(db))) }
+                guard prepared == SQLITE_OK else { throw queryError(db, code: prepared, cancellable: cancellable, inTransaction: inTransaction) }
                 cursor = tail
                 guard let statement else { continue }
                 defer { sqlite3_finalize(statement) }
@@ -84,7 +125,7 @@ public actor SQLiteDatabase {
                     status = sqlite3_step(statement)
                 }
                 guard status == SQLITE_DONE || (truncated && status == SQLITE_ROW) else {
-                    throw DatabaseError(String(cString: sqlite3_errmsg(db)))
+                    throw queryError(db, code: status, cancellable: cancellable, inTransaction: inTransaction)
                 }
                 result.columns = (0..<columnCount).map { String(cString: sqlite3_column_name(statement, Int32($0))) }
                 result.columnMetadata = (0..<columnCount).map { index in
@@ -99,6 +140,14 @@ public actor SQLiteDatabase {
         result.elapsed = Date().timeIntervalSince(start)
         result.message = statements > 1 ? "\(statements) statements executed · last result shown" : "Query completed"
         return result
+    }
+
+    private func queryError(_ db: OpaquePointer, code: Int32, cancellable: Bool, inTransaction: Bool) -> Error {
+        if code == SQLITE_INTERRUPT, cancellable, Task.isCancelled {
+            if inTransaction, sqlite3_get_autocommit(db) != 0 { return QueryInterruption.sqliteTransactionRolledBack }
+            return CancellationError()
+        }
+        return DatabaseError(String(cString: sqlite3_errmsg(db)))
     }
 
     public func exportCSV(_ sql: String, to destination: URL, onProgress: QueryExportProgressHandler = { _ in }) throws -> QueryExportSummary {

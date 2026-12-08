@@ -126,7 +126,7 @@ final class TableBrowseTests: XCTestCase {
 private actor PreviewSession: DatabaseConnectionSession {
     func connect(password: String, onEvent: @escaping ConnectionEventHandler) {}
     func validateConnection() {}
-    func execute(_ sql: String) -> QueryResult { QueryResult(columns: ["executed"], rows: [[sql]], message: "Preview complete") }
+    func executeCancellable(_ sql: String) -> QueryResult { QueryResult(columns: ["executed"], rows: [[sql]], message: "Preview complete") }
     func schema() -> [SchemaTable] { [] }
     func commit() -> QueryResult { QueryResult() }
     func rollback() -> QueryResult { QueryResult() }

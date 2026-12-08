@@ -19,9 +19,14 @@ enum AgentCLI {
         let error: String
     }
 
+    private struct ConsoleAppend: Encodable {
+        let requestID: UUID
+        let queued = true
+    }
+
     private static let maximumQueryBytes = 64 * 1024
     private static let maximumResponseBytes = 256 * 1024
-    private static let usage = "dbdbdeep agent connections | agent schema <connection-id> | agent query <connection-id> | agent write <connection-id> (command on stdin)"
+    private static let usage = "dbdbdeep agent connections | agent schema <connection-id> | agent query <connection-id> | agent write <connection-id> | agent console append <connection-id> (query on stdin)"
 
     static func run(_ arguments: [String], directory: URL = WorkspaceDefaults.directory) async -> Int32 {
         let encoder = JSONEncoder()
@@ -47,6 +52,10 @@ enum AgentCLI {
                     try readQuery(), on: arguments[1], directory: directory, confirm: AgentWriteApproval.confirm
                 )
                 try writeResult(result, encoder: encoder)
+            case "console":
+                guard arguments.count == 3, arguments[1] == "append" else { throw DatabaseError(usage) }
+                let request = try enqueueConsoleQuery(try readQuery(), on: arguments[2], directory: directory)
+                try write(Response(result: ConsoleAppend(requestID: request.id)), encoder: encoder)
             default:
                 throw DatabaseError(usage)
             }
@@ -55,6 +64,22 @@ enum AgentCLI {
             let message = (error as? DatabaseError)?.message ?? "The local dbdbdeep workspace could not be read."
             try? write(Failure(error: message), encoder: encoder)
             return 1
+        }
+    }
+
+    static func enqueueConsoleQuery(_ query: String, on id: String, directory: URL) throws -> AgentConsoleInbox.Request {
+        let target = id == "demo" ? nil : try connection(id, in: directory)
+        if id == "demo", let workspace = try WorkspaceFileStore(directory: directory).load(),
+           !workspace.connections.contains(where: { $0.kind == .sample }) {
+            throw DatabaseError("The workspace has no SQLite playground console.")
+        }
+        guard QueryLanguage(target?.kind).singleStatement(in: query) != nil else {
+            throw DatabaseError("Pass one complete query to append to the console.")
+        }
+        do {
+            return try AgentConsoleInbox(workspace: directory).enqueue(query, connectionID: target?.id)
+        } catch {
+            throw DatabaseError("Could not queue the query for the local dbdbdeep console.")
         }
     }
 

@@ -139,7 +139,7 @@ private actor ExportTestSession: DatabaseConnectionSession {
     init(paused: Bool = false, fails: Bool = false) { self.paused = paused; self.fails = fails }
     func connect(password: String, onEvent: @escaping ConnectionEventHandler) { valid = true; connections += 1 }
     func validateConnection() throws { if !valid { throw DatabaseError("expired") } }
-    func execute(_ sql: String) -> QueryResult { QueryResult(columns: ["id"], rows: [["1"]]) }
+    func executeCancellable(_ sql: String) -> QueryResult { QueryResult(columns: ["id"], rows: [["1"]]) }
     func schema() -> [SchemaTable] { [] }
     func commit() -> QueryResult { QueryResult() }
     func rollback() -> QueryResult { QueryResult() }

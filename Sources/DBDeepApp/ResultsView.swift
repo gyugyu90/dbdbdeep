@@ -116,11 +116,7 @@ struct ResultsView: View {
             }
         }.background(Theme.surface).overlay(alignment: .top) { Theme.line.frame(height: 1) }
             .disabled(store.isRunningQuery || store.isExporting)
-            .overlay {
-                if store.isRunningQuery || store.isExporting {
-                    QueryLoadingOverlay(status: store.status, title: store.isExporting ? "Exporting query results…" : "Waiting for results…")
-                }
-            }
+            .overlay { loadingOverlay }
             .onChange(of: store.result?.id, initial: true) { _, _ in
                 filter = ""; clearSelection()
                 columnDrag = nil
@@ -141,6 +137,15 @@ struct ResultsView: View {
                 do { try await Task.sleep(for: .seconds(1.3)) } catch { return }
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { copiedCell = nil }
             }
+    }
+
+    @ViewBuilder
+    private var loadingOverlay: some View {
+        if store.isRunningQuery || store.isExporting {
+            let title = store.isExporting ? "Exporting query results…" : store.isCancellingQuery ? "Cancelling query…" : "Waiting for results…"
+            let cancel: (() -> Void)? = store.canCancelQuery ? { store.cancelQuery() } : nil
+            QueryLoadingOverlay(status: store.status, title: title, cancel: cancel)
+        }
     }
 
     private func width(_ index: Int, result: QueryResult) -> CGFloat {

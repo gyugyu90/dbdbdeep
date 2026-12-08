@@ -31,6 +31,10 @@ struct WorkspaceView: View {
         }
         .sheet(isPresented: $store.showBookmark) { BookmarkSheet(bookmark: store.editingBookmark) }
         .task { await store.start() }
+        .onReceive(DistributedNotificationCenter.default().publisher(
+            for: AgentConsoleInbox.changed, object: store.directory.standardizedFileURL.path as NSString
+        ).receive(on: RunLoop.main)) { _ in store.importAgentConsoleQueries() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in store.importAgentConsoleQueries() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in store.persist(waitForDrafts: true) }
     }
 

@@ -64,7 +64,7 @@ final class DatabaseSessions {
         if connection.kind == .sample {
             guard let sqlite else { throw DatabaseError("먼저 연결해 주세요.") }
             do {
-                let result = try await sqlite.execute(sql)
+                let result = try await sqlite.executeCancellable(sql)
                 try await sqlite.ensureTransaction()
                 return result
             } catch {
@@ -72,7 +72,7 @@ final class DatabaseSessions {
                 throw error
             }
         }
-        return try await remoteSession(for: connection).execute(sql)
+        return try await remoteSession(for: connection).executeCancellable(sql)
     }
 
     func exportCSV(_ sql: String, on connection: DBConnection, to destination: URL, onProgress: @escaping QueryExportProgressHandler) async throws -> QueryExportSummary {

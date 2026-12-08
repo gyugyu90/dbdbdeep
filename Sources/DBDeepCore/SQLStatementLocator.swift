@@ -36,11 +36,12 @@ public enum SQLStatementLocator {
         guard let incoming = singleStatement(in: statement) else { return nil }
         let tokens = tokenize(sql)
         let existing = statements(in: sql)
-        guard tokens.allSatisfy({ token in
-            token.kind == .semicolon || token.kind == .slash || existing.contains {
-                token.range.location >= $0.range.location && NSMaxRange(token.range) <= NSMaxRange($0.range)
-            }
-        }) else { return nil }
+        var current = 0
+        for token in tokens where token.kind != .semicolon && token.kind != .slash {
+            while current < existing.count && NSMaxRange(existing[current].range) <= token.range.location { current += 1 }
+            guard current < existing.count, token.range.location >= existing[current].range.location,
+                  NSMaxRange(token.range) <= NSMaxRange(existing[current].range) else { return nil }
+        }
         var combined = sql
         if !combined.isEmpty {
             if let last = tokens.last, last.kind != .semicolon && last.kind != .slash { combined += "\n;" }

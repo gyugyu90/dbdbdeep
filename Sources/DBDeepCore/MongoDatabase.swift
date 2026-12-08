@@ -17,6 +17,30 @@ private final class MongoProcessErrorBuffer: @unchecked Sendable {
     }
 }
 
+private final class MongoQueryInterruption: @unchecked Sendable {
+    private let process: Process
+    private let lock = NSLock()
+    private var completed = false
+    private var stopped = false
+
+    init(_ process: Process) { self.process = process }
+
+    func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !completed, process.isRunning else { return }
+        stopped = true
+        process.terminate()
+    }
+
+    func finish() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        completed = true
+        return stopped
+    }
+}
+
 private final class MongoSession {
     let process = Process()
     let input = Pipe()
@@ -38,6 +62,7 @@ private final class MongoSession {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         let buffer = errorBuffer
         errors.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
@@ -138,6 +163,26 @@ public actor MongoDatabase {
             throw DatabaseError("Enter one complete MongoDB query, such as db.customers.find({}).limit(100), or a JSON command.")
         }
         return try session.request("execute", sql: statement.text)
+    }
+
+    public func executeCancellable(_ command: String) async throws -> QueryResult {
+        try Task.checkCancellation()
+        guard let session else { throw DatabaseError("먼저 MongoDB에 연결해 주세요.") }
+        guard let statement = MongoQueryDocument.singleStatement(in: command) else {
+            throw DatabaseError("Enter one complete MongoDB query, such as db.customers.find({}).limit(100), or a JSON command.")
+        }
+        let interruption = MongoQueryInterruption(session.process)
+        return try await withTaskCancellationHandler {
+            let result = Result { try Task.checkCancellation(); return try session.request("execute", sql: statement.text) }
+            if interruption.finish() {
+                self.session = nil
+                fieldCache.removeAll()
+                if case .failure = result { throw QueryInterruption.mongoSessionClosed }
+            }
+            return try result.get()
+        } onCancel: {
+            interruption.stop()
+        }
     }
 
     public func validateConnection() throws {

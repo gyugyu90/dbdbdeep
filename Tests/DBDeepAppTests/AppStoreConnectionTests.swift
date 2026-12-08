@@ -190,6 +190,7 @@ final class AppStoreConnectionTests: XCTestCase {
         await session.waitUntilConnecting()
         XCTAssertTrue(store.isBusy)
         XCTAssertTrue(store.isRunningQuery)
+        XCTAssertFalse(store.canCancelQuery)
         store.query = "DELETE FROM notes"
         store.selectedSQL = ""
 
@@ -215,6 +216,7 @@ final class AppStoreConnectionTests: XCTestCase {
 
         XCTAssertTrue(store.isRunningQuery)
         XCTAssertTrue(store.isBusy)
+        XCTAssertTrue(store.canCancelQuery)
         XCTAssertFalse(store.canRunQuery)
 
         await session.resumeExecution()
@@ -241,6 +243,68 @@ final class AppStoreConnectionTests: XCTestCase {
         XCTAssertFalse(store.isRunningQuery)
         XCTAssertFalse(store.isBusy)
         XCTAssertEqual(store.error, "ORA-00942: table does not exist")
+    }
+
+    func testCancelKeepsPreviousResultAndOracleSessionAvailable() async throws {
+        let session = FakeOracleSession()
+        let store = try makeStore([session])
+        store.query = "SELECT 'previous' FROM dual"
+        await store.run()
+        let previous = store.result?.id
+        await session.pauseNextExecution()
+        let execution = Task { await store.refreshResults() }
+        await session.waitUntilExecuting()
+
+        store.cancelQuery()
+        XCTAssertTrue(store.isCancellingQuery)
+        XCTAssertFalse(store.canCancelQuery)
+        XCTAssertFalse(store.canRunQuery)
+        await session.resumeExecution()
+        await execution.value
+
+        XCTAssertEqual(store.status, "Query cancelled")
+        XCTAssertNil(store.error)
+        XCTAssertFalse(store.isBusy)
+        XCTAssertFalse(store.isRunningQuery)
+        XCTAssertFalse(store.isCancellingQuery)
+        XCTAssertTrue(store.isConnected)
+        XCTAssertEqual(store.result?.id, previous)
+        XCTAssertEqual(store.history.count, 1)
+        await store.run()
+        XCTAssertEqual(store.history.count, 2)
+    }
+
+    func testCancelInterruptsAnExecutingSQLiteQuery() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let store = AppStore(directory: directory)
+        store.query = "SELECT 1;"
+        await store.run()
+        let previous = store.result?.id
+        store.query = """
+        WITH RECURSIVE sequence(n) AS (
+            SELECT 1 UNION ALL SELECT n + 1 FROM sequence WHERE n < 30000000
+        )
+        SELECT sum(n) FROM sequence;
+        """
+        let stopped = expectation(description: "SQLite execution was interrupted")
+        let execution = Task {
+            await store.run()
+            stopped.fulfill()
+        }
+        for _ in 0..<100 where !store.canCancelQuery { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(store.canCancelQuery)
+        try await Task.sleep(for: .milliseconds(100))
+        store.cancelQuery()
+        await fulfillment(of: [stopped], timeout: 2)
+        await execution.value
+
+        XCTAssertEqual(store.status, "Query cancelled")
+        XCTAssertEqual(store.result?.id, previous)
+        XCTAssertTrue(store.isConnected)
+        store.query = "SELECT 2;"
+        await store.run()
+        XCTAssertEqual(store.result?.rows, [["2"]])
     }
 
     func testManualConnectionDoesNotShowQueryLoading() async throws {
@@ -301,7 +365,7 @@ private actor FakeOracleSession: DatabaseConnectionSession {
     private let executionError: String?
     private let expiresDuringExecution: Bool
     private let pausesConnection: Bool
-    private let pausesExecution: Bool
+    private var pausesExecution: Bool
     private var connecting = false
     private var observers: [CheckedContinuation<Void, Never>] = []
     private var connectionWaiter: CheckedContinuation<Void, Never>?
@@ -333,12 +397,16 @@ private actor FakeOracleSession: DatabaseConnectionSession {
         if !valid { throw DatabaseError("Session expired") }
     }
 
-    func execute(_ sql: String) async throws -> QueryResult {
+    func executeCancellable(_ sql: String) async throws -> QueryResult {
         actions.append("execute:" + sql)
         executing = true
         executionObservers.forEach { $0.resume() }
         executionObservers.removeAll()
-        if pausesExecution { await withCheckedContinuation { executionWaiter = $0 } }
+        if pausesExecution {
+            pausesExecution = false
+            await withCheckedContinuation { executionWaiter = $0 }
+        }
+        try Task.checkCancellation()
         if expiresDuringExecution { valid = false }
         if let executionError { throw DatabaseError(executionError) }
         return QueryResult(columns: ["value"], rows: [["1"]], message: "Query completed")
@@ -353,6 +421,11 @@ private actor FakeOracleSession: DatabaseConnectionSession {
     func rollback() -> QueryResult { actions.append("rollback"); return QueryResult() }
     func disconnect() { actions.append("disconnect"); valid = false }
     func expire() { valid = false }
+
+    func pauseNextExecution() {
+        executing = false
+        pausesExecution = true
+    }
 
     func waitUntilConnecting() async {
         if connecting { return }

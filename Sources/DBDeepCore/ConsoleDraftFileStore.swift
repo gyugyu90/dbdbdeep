@@ -4,11 +4,13 @@ public struct ConsoleDraft: Codable, Equatable, Sendable {
     public var connectionName: String
     public var query: String
     public var updatedAt: Date
+    public var lastAgentAppendID: UUID?
 
-    public init(connectionName: String, query: String, updatedAt: Date = Date()) {
+    public init(connectionName: String, query: String, updatedAt: Date = Date(), lastAgentAppendID: UUID? = nil) {
         self.connectionName = connectionName
         self.query = query
         self.updatedAt = updatedAt
+        self.lastAgentAppendID = lastAgentAppendID
     }
 }
 

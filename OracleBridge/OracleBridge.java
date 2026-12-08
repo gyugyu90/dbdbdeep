@@ -16,7 +16,7 @@ public final class OracleBridge {
         return new String(bytes, StandardCharsets.UTF_8);
     }
 
-    private static void send(String json) throws IOException {
+    private static synchronized void send(String json) throws IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         output.writeInt(bytes.length);
         output.write(bytes);
@@ -93,16 +93,22 @@ public final class OracleBridge {
     }
 
     private static String execute(Connection connection, String sql, int rowLimit, int timeout) throws SQLException, IOException {
+        return execute(connection, sql, rowLimit, timeout, null);
+    }
+
+    private static String execute(Connection connection, String sql, int rowLimit, int timeout, RunningQuery running) throws SQLException, IOException {
         long start = System.nanoTime();
         StringBuilder columns = new StringBuilder("[");
         StringBuilder columnMetadata = new StringBuilder("[");
         StringBuilder rows = new StringBuilder("[");
         int affected = 0;
         boolean truncated = false;
+        String statementText = normalize(sql);
         try (Statement statement = connection.createStatement()) {
             statement.setQueryTimeout(timeout);
             statement.setFetchSize(100);
-            if (statement.execute(normalize(sql))) {
+            if (running != null) running.attach(statement);
+            if (statement.execute(statementText)) {
                 try (ResultSet rs = statement.getResultSet()) {
                     ResultSetMetaData meta = rs.getMetaData();
                     int count = meta.getColumnCount();
@@ -114,6 +120,7 @@ public final class OracleBridge {
                     }
                     int n = 0;
                     while (rs.next()) {
+                        if (running != null) running.checkCancelled();
                         if (n == rowLimit) { truncated = true; break; }
                         if (n++ > 0) rows.append(',');
                         rows.append('[');
@@ -142,6 +149,57 @@ public final class OracleBridge {
         return "{\"columns\":" + columns.append(']') + ",\"columnMetadata\":" + columnMetadata.append(']') + ",\"rows\":" + rows.append(']') +
             ",\"affected\":" + affected + ",\"elapsed\":" + (System.nanoTime() - start) / 1e9 +
             ",\"truncated\":" + truncated + ",\"message\":\"Query completed\"}";
+    }
+
+    private static final class RunningQuery {
+        final String id;
+        final Thread worker;
+        private Statement statement;
+        private volatile boolean cancelled;
+        private boolean finished;
+
+        RunningQuery(String id, Connection connection, String sql) {
+            this.id = id;
+            worker = Thread.ofPlatform().daemon().unstarted(() -> {
+                String response;
+                try { response = execute(connection, sql, 1000, 60, this); }
+                catch (Exception | LinkageError error) { response = failure(error, "session"); }
+                finally { finish(); }
+                try { send(response); } catch (IOException ignored) {}
+            });
+        }
+
+        synchronized void attach(Statement statement) throws SQLException {
+            checkCancelled();
+            this.statement = statement;
+        }
+
+        void checkCancelled() throws SQLException {
+            if (cancelled) throw new SQLException("Query cancelled", null, 1013);
+        }
+
+        void cancel() {
+            if (cancelled) return;
+            cancelled = true;
+            Thread.ofPlatform().daemon().start(() -> {
+                try {
+                    while (cancelStatement()) Thread.sleep(150);
+                } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            });
+        }
+
+        private synchronized boolean cancelStatement() {
+            if (finished) return false;
+            if (statement != null) {
+                try { statement.cancel(); } catch (SQLException ignored) {}
+            }
+            return true;
+        }
+
+        private synchronized void finish() {
+            finished = true;
+            statement = null;
+        }
     }
 
     static String agentSelect(Connection connection, String sql) throws SQLException, IOException {
@@ -326,6 +384,7 @@ public final class OracleBridge {
             return;
         }
         Connection connection = null;
+        RunningQuery running = null;
         String stage = "driver";
         try {
             String url = read();
@@ -359,6 +418,19 @@ public final class OracleBridge {
             while (true) {
                 String action = read();
                 String sql = read();
+                if (action.equals("cancel")) {
+                    if (running != null && running.id.equals(sql)) running.cancel();
+                    continue;
+                }
+                if (running != null) {
+                    running.worker.join();
+                    running = null;
+                }
+                if (action.startsWith("execute:")) {
+                    running = new RunningQuery(action.substring("execute:".length()), connection, sql);
+                    running.worker.start();
+                    continue;
+                }
                 try {
                     switch (action) {
                         case "validate": verifyConnection(connection, 5); send(empty("Connection verified")); break;
@@ -384,6 +456,10 @@ public final class OracleBridge {
         } catch (Exception | LinkageError error) {
             send(failure(error, stage));
         } finally {
+            if (running != null) {
+                running.cancel();
+                running.worker.join();
+            }
             if (connection != null) {
                 try { connection.rollback(); } catch (SQLException ignored) {}
                 connection.close();

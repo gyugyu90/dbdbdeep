@@ -19,12 +19,71 @@ private final class ProcessErrorBuffer: @unchecked Sendable {
     }
 }
 
+private final class OracleRequestWriter: @unchecked Sendable {
+    private let handle: FileHandle
+    private let lock = NSLock()
+
+    init(_ handle: FileHandle) {
+        self.handle = handle
+        _ = fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1)
+    }
+
+    func send(_ fields: [String]) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        for field in fields {
+            let bytes = Data(field.utf8)
+            var size = UInt32(bytes.count).bigEndian
+            try withUnsafeBytes(of: &size) { try handle.write(contentsOf: Data($0)) }
+            try handle.write(contentsOf: bytes)
+        }
+    }
+
+    func cancel(_ id: String) {
+        DispatchQueue.global(qos: .userInitiated).async { try? self.send(["cancel", id]) }
+    }
+
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        try? handle.close()
+    }
+}
+
+private final class OracleQueryInterruption: @unchecked Sendable {
+    private let lock = NSLock()
+    private let writer: OracleRequestWriter
+    private let id: String
+    private var sent = false
+    private var cancelled = false
+
+    init(writer: OracleRequestWriter, id: String) {
+        self.writer = writer
+        self.id = id
+    }
+
+    func didSend() {
+        lock.lock()
+        defer { lock.unlock() }
+        sent = true
+        if cancelled { writer.cancel(id) }
+    }
+
+    func cancel() {
+        lock.lock()
+        defer { lock.unlock() }
+        cancelled = true
+        if sent { writer.cancel(id) }
+    }
+}
+
 private final class OracleSession {
     let process = Process()
     let input = Pipe()
     let output = Pipe()
     private let errors = Pipe()
     private let errorBuffer = ProcessErrorBuffer()
+    let writer: OracleRequestWriter
 
     private init(connection: DBConnection, runtime: URL) throws {
         let java = runtime.appendingPathComponent("jre/bin/java")
@@ -35,6 +94,7 @@ private final class OracleSession {
         }
         let libraries = OracleDriverLibraries.resolve(connection: connection, runtime: runtime)
         try OracleDriverLibraries.validate(libraries)
+        writer = OracleRequestWriter(input.fileHandleForWriting)
         process.executableURL = java
         process.arguments = ["-Djava.awt.headless=true", "-cp", ([classes.path] + libraries.map(\.path)).joined(separator: ":"), "OracleBridge"]
         process.standardInput = input
@@ -73,18 +133,13 @@ private final class OracleSession {
 
     deinit {
         errors.fileHandleForReading.readabilityHandler = nil
-        try? input.fileHandleForWriting.close()
+        writer.close()
         if process.isRunning { process.terminate() }
     }
 
     private func send(_ fields: [String]) throws {
         guard process.isRunning else { throw DatabaseError("Oracle 세션이 종료되었습니다. 다시 연결해 주세요.") }
-        for field in fields {
-            let bytes = Data(field.utf8)
-            var size = UInt32(bytes.count).bigEndian
-            try withUnsafeBytes(of: &size) { try input.fileHandleForWriting.write(contentsOf: Data($0)) }
-            try input.fileHandleForWriting.write(contentsOf: bytes)
-        }
+        try writer.send(fields)
     }
 
     private func readExactly(_ count: Int) throws -> Data {
@@ -119,8 +174,9 @@ private final class OracleSession {
         }
     }
 
-    func request(_ action: String, sql: String = "") throws -> QueryResult {
+    func request(_ action: String, sql: String = "", afterSending: () -> Void = {}) throws -> QueryResult {
         try send([action, sql])
+        afterSending()
         switch try receiveFrame() {
         case .result(let result): return result
         case .failure(let failure): throw failure
@@ -146,6 +202,25 @@ public actor OracleDatabase {
         guard let session else { throw DatabaseError("먼저 Oracle에 연결해 주세요.") }
         guard !sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw DatabaseError("실행할 SQL을 입력해 주세요.") }
         return try session.request("execute", sql: sql)
+    }
+
+    public func executeCancellable(_ sql: String) async throws -> QueryResult {
+        try Task.checkCancellation()
+        guard let session else { throw DatabaseError("먼저 Oracle에 연결해 주세요.") }
+        guard !sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw DatabaseError("실행할 SQL을 입력해 주세요.") }
+        let id = UUID().uuidString
+        let writer = session.writer
+        let interruption = OracleQueryInterruption(writer: writer, id: id)
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            do {
+                return try session.request("execute:\(id)", sql: sql, afterSending: interruption.didSend)
+            } catch let failure as OracleConnectionFailure where failure.errorCode == 1013 && Task.isCancelled {
+                throw CancellationError()
+            }
+        } onCancel: {
+            interruption.cancel()
+        }
     }
 
     public func exportCSV(_ sql: String, to destination: URL, onProgress: QueryExportProgressHandler = { _ in }) throws -> QueryExportSummary {

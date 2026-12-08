@@ -52,7 +52,7 @@ private actor FakeMongoSession: DatabaseConnectionSession {
     var actions: [String] = []
     func connect(password: String, onEvent: @escaping ConnectionEventHandler) { actions.append("connect:" + password) }
     func validateConnection() { actions.append("validate") }
-    func execute(_ sql: String) -> QueryResult { actions.append("execute:" + sql); return QueryResult(message: "Query completed") }
+    func executeCancellable(_ sql: String) -> QueryResult { actions.append("execute:" + sql); return QueryResult(message: "Query completed") }
     func schema() -> [SchemaTable] { actions.append("schema"); return [SchemaTable(name: "items")] }
     func commit() -> QueryResult { actions.append("commit"); return QueryResult() }
     func rollback() -> QueryResult { actions.append("rollback"); return QueryResult() }

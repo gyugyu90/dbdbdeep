@@ -5,11 +5,12 @@ run_app() {
     executable="$1/Contents/MacOS/dbdbdeep"
     [ -x "$executable" ] || return 1
     version=$(/usr/libexec/PlistBuddy -c 'Print :DBDeepAgentProtocolVersion' "$1/Contents/Info.plist" 2>/dev/null) || return 1
-    if [ "${2:-}" = write ]; then
-        [ "$version" = 2 ] || return 1
-    else
-        [ "$version" = 1 ] || [ "$version" = 2 ] || return 1
-    fi
+    case "${2:-}:$version" in
+        console:3 | write:[23]) ;;
+        console:* | write:*) return 1 ;;
+        *:[123]) ;;
+        *) return 1 ;;
+    esac
     shift
     exec "$executable" agent "$@"
 }

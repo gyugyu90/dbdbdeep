@@ -2,7 +2,7 @@
 
 A cheerful macOS app for exploring Oracle and MongoDB databases, running queries, and keeping your favorite queries close. Includes a local SQLite playground to try things out without a server.
 
-**Version 0.3.3**
+**Version 0.4.0**
 
 ## Get started
 
@@ -84,6 +84,7 @@ Autocomplete suggests collections after `db.` or inside `getCollection("…")`, 
 - Place the cursor in a SQL statement and click **Run statement** or press `⌘↵` (Return or keypad Enter) to run just that statement. In the whitespace between statements or after the final query, both Run statement and bookmarking target the nearest statement before the cursor. Separate statements with semicolons. Selecting text switches to **Run selection**, which runs only the selected text. Oracle accepts one SQL statement or PL/SQL block at a time.
 - Schema suggestions appear as you type: tables after `FROM` or `JOIN`, and columns in expressions such as `SELECT` and `WHERE`. Table aliases work too (`c.`). Use `↑`/`↓` to choose, `Tab` or `Return` to insert, `Esc` to close, or `Control-Space` to request suggestions. Connect first to load your Oracle schema.
 - Before running SQL, the app checks the session and reconnects if needed. If the connection fails during execution, the query is not automatically repeated; check the outcome before running it again.
+- Click **Cancel query** in Results to stop the running query and keep the previous result. Cancelling a MongoDB request closes its connection. Verify the outcome of a MongoDB write before retrying it.
 - Oracle and SQLite changes use **manual commit**. Press `⌘⇧↵` to commit, or choose **Query → Rollback changes** to undo uncommitted changes. Oracle DDL follows its [implicit commit rules](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/COMMIT.html).
 - Results preview up to 1,000 rows. Filter the fetched rows or double-click a value to copy it; long Oracle text values are previews.
 - For Oracle and SQLite SELECT results, press `⌘⇧E` or choose **Export all query rows as CSV…** from the export menu to read every row through a database cursor. The original SELECT runs again on the same connection; explicit `LIMIT` and `FETCH FIRST` clauses still apply. Progress shows the processed row count. Long text/CLOB values are exported in full, nulls become empty fields, and binary values use `0x` hexadecimal text. The destination is replaced only after a successful export. **Export fetched rows as CSV…** saves the current preview without rerunning the query; this is also the available CSV export for MongoDB results.
@@ -119,6 +120,8 @@ SQL
 ```
 
 `demo` is an isolated SQLite sample. For a remote database, edit its saved connection in the app, enable **Allow local LLM queries**, and save. Use a database account with grants scoped to your work. The CLI uses Keychain credentials and opens its own session. Oracle supports `SELECT` in a read-only transaction. MongoDB supports `find` and `findOne` queries.
+
+Use `agent console append <connection-id>` with a query on stdin to leave it at the end of that connection's Query Console draft. It is saved locally for the app to pick up, including on its next launch, without executing the query. Use `demo` for the SQLite playground.
 
 Use `agent write <connection-id>` to submit one Oracle `INSERT`, `UPDATE`, or `DELETE`, or a MongoDB JSON command for one of those operations. dbdbdeep shows the target and exact command in a confirmation window before running it. Oracle writes are committed after execution. MongoDB applies writes immediately.
 

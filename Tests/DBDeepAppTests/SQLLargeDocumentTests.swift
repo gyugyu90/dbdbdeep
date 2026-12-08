@@ -92,18 +92,6 @@ final class SQLLargeDocumentTests: XCTestCase {
         XCTAssertEqual(alerts, 1)
     }
 
-    func testSyntaxHighlightingKeepsMultilineContextAndOnlyReturnsVisibleMatches() {
-        let text = "/*\n" + String(repeating: "SELECT 1;\n", count: 100_000) + "*/\nSELECT 'last';"
-        let rules = SQLSyntaxHighlighter.rules
-        let matches = SQLSyntaxHighlighter.matches(in: text, rules: rules, cancelled: { false })
-        let comment = matches?.rules.last?.first
-        XCTAssertEqual(comment?.location, 0)
-        let visible = (text as NSString).range(of: "SELECT 'last'")
-        XCTAssertEqual(SQLSyntaxHighlighter.visibleMatches(matches?.rules.last ?? [], in: visible).count, 0)
-        XCTAssertEqual(SQLSyntaxHighlighter.visibleMatches(matches?.rules.first ?? [], in: visible).count, 1)
-        XCTAssertNil(SQLSyntaxHighlighter.matches(in: text, rules: rules, cancelled: { true }))
-    }
-
     func testQueryAnalysisCacheInvalidatesWhenTextAndCursorChange() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

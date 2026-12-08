@@ -1,6 +1,6 @@
 import Foundation
 
-struct SQLLineIndex {
+struct SQLLineIndex: Sendable {
     static let maximumLines = 100_000
     let starts: [Int]
     let length: Int

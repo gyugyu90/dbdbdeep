@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import DBDeepCore
 import SwiftUI
 
@@ -12,9 +13,10 @@ struct SQLTextEditor: NSViewRepresentable {
     var focusRequest: SQLEditorFocus?
     var findRequest: UUID?
     var completionContextID: UUID?
+    var agentConsoleAppends: AnyPublisher<(connectionID: UUID, text: String), Never>?
     var loadMongoFields: (String) async -> [SchemaColumn]
 
-    init(text: Binding<String>, selection: Binding<String>, cursorLocation: Binding<Int> = .constant(0), tables: [SchemaTable] = [], connectionKind: DBConnection.Kind = .oracle, focusRequest: SQLEditorFocus? = nil, findRequest: UUID? = nil, completionContextID: UUID? = nil, loadMongoFields: @escaping (String) async -> [SchemaColumn] = { _ in [] }) {
+    init(text: Binding<String>, selection: Binding<String>, cursorLocation: Binding<Int> = .constant(0), tables: [SchemaTable] = [], connectionKind: DBConnection.Kind = .oracle, focusRequest: SQLEditorFocus? = nil, findRequest: UUID? = nil, completionContextID: UUID? = nil, agentConsoleAppends: AnyPublisher<(connectionID: UUID, text: String), Never>? = nil, loadMongoFields: @escaping (String) async -> [SchemaColumn] = { _ in [] }) {
         _text = text
         _selection = selection
         _cursorLocation = cursorLocation
@@ -23,6 +25,7 @@ struct SQLTextEditor: NSViewRepresentable {
         self.focusRequest = focusRequest
         self.findRequest = findRequest
         self.completionContextID = completionContextID
+        self.agentConsoleAppends = agentConsoleAppends
         self.loadMongoFields = loadMongoFields
     }
 
@@ -81,9 +84,8 @@ struct SQLTextEditor: NSViewRepresentable {
         scroll.hasVerticalRuler = true
         scroll.rulersVisible = true
         scroll.verticalRulerView = LineNumberRuler(textView: view, scrollView: scroll)
-        coordinator.replaceText(in: view, with: text)
         coordinator.observeScrolling(scroll)
-        coordinator.highlight(view)
+        coordinator.replaceText(in: view, with: text)
         return scroll
     }
 
@@ -100,10 +102,9 @@ struct SQLTextEditor: NSViewRepresentable {
             context.coordinator.dismissCompletion()
             context.coordinator.replaceText(in: view, with: text)
             view.undoManager?.removeAllActions()
-            context.coordinator.highlight(view)
         } else if appearanceChanged {
             context.coordinator.dismissCompletion()
-            context.coordinator.highlight(view)
+            context.coordinator.refreshSyntaxAppearance()
         }
         scroll.verticalRulerView?.needsDisplay = true
         context.coordinator.scheduleFocus(in: view)
@@ -126,11 +127,9 @@ struct SQLTextEditor: NSViewRepresentable {
         private var applyingLimit = false
         private var boundsObserver: NSObjectProtocol?
         private var scrollbarController: ScrollbarController?
-        private var highlightWork: DispatchWorkItem?
-        private var highlightTask: Task<Void, Never>?
-        private var highlightID = UUID()
-        private var syntaxMatches: SQLSyntaxHighlighter.Matches?
-        private let syntaxRules = SQLSyntaxHighlighter.rules
+        private var syntaxHighlighting: SQLSyntaxHighlighting?
+        private var agentConsoleSubscription: AnyCancellable?
+        private var lineIndex = SQLLineIndex("")
         private var completionID = UUID()
         private let analysisQueue = DispatchQueue(label: "studio.dbdbdeep.sql-analysis", qos: .userInitiated)
         var onTruncate: (() -> Void)?
@@ -142,18 +141,22 @@ struct SQLTextEditor: NSViewRepresentable {
 
         deinit {
             if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
-            highlightWork?.cancel()
-            highlightTask?.cancel()
             completionWork?.cancel()
             completionTask?.cancel()
         }
 
         func observeScrolling(_ scroll: NSScrollView) {
             scrollbarController = ScrollbarController(scroll)
+            if let view = scroll.documentView as? NSTextView {
+                syntaxHighlighting = SQLSyntaxHighlighting(view: view)
+                agentConsoleSubscription = parent.agentConsoleAppends?.sink { [weak self, weak view] append in
+                    guard let self, let view, self.parent.completionContextID == append.connectionID else { return }
+                    self.appendAgentText(in: view, with: append.text)
+                }
+            }
             scroll.contentView.postsBoundsChangedNotifications = true
             boundsObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self, weak scroll] _ in
-                guard let view = scroll?.documentView as? NSTextView else { return }
-                self?.highlightVisibleText(view)
+                self?.syntaxHighlighting?.paintVisibleText()
                 scroll?.verticalRulerView?.needsDisplay = true
             }
         }
@@ -162,18 +165,24 @@ struct SQLTextEditor: NSViewRepresentable {
             scrollbarController = nil
             if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
             boundsObserver = nil
-            highlightID = UUID()
-            highlightWork?.cancel()
-            highlightTask?.cancel()
+            syntaxHighlighting?.stop()
+            syntaxHighlighting = nil
+            agentConsoleSubscription = nil
             dismissCompletion()
         }
+
+        func refreshSyntaxAppearance() { syntaxHighlighting?.refreshAppearance() }
 
         func replaceText(in view: NSTextView, with text: String) {
             synchronizingSelection = true
             defer { synchronizingSelection = false }
-            let limited = SQLLineIndex(text).truncated(text)
-            view.string = limited ?? text
+            let index = SQLLineIndex(text)
+            let limited = index.truncated(text)
+            let replacement = limited ?? text
+            syntaxHighlighting?.reset()
+            view.string = replacement
             view.setSelectedRange(NSRange(location: 0, length: 0))
+            updateLineIndex(limited.map(SQLLineIndex.init) ?? index, for: replacement, in: view)
             if let limited {
                 DispatchQueue.main.async { [weak self, weak view] in
                     guard let self, let view, self.parent.text == text else { return }
@@ -181,6 +190,22 @@ struct SQLTextEditor: NSViewRepresentable {
                     self.notifyTruncation(in: view)
                 }
             }
+        }
+
+        private func appendAgentText(in view: NSTextView, with text: String) {
+            let existing = view.string.utf16
+            guard let storage = view.textStorage, text.utf16.starts(with: existing) else { return }
+            let range = NSRange(location: existing.count, length: 0)
+            let addition = String(decoding: text.utf16.dropFirst(range.location), as: UTF16.self)
+            dismissCompletion()
+            synchronizingSelection = true
+            defer { synchronizingSelection = false }
+            view.breakUndoCoalescing()
+            guard view.shouldChangeText(in: range, replacementString: addition) else { return }
+            storage.replaceCharacters(in: range, with: addition)
+            view.didChangeText()
+            view.breakUndoCoalescing()
+            updateLineIndex(SQLLineIndex(text), for: text, in: view)
         }
 
         func scheduleFocus(in view: NSTextView) {
@@ -218,14 +243,15 @@ struct SQLTextEditor: NSViewRepresentable {
         }
         func textDidChange(_ notification: Notification) {
             guard !synchronizingSelection, let view = notification.object as? NSTextView else { return }
-            if !applyingLimit, !view.hasMarkedText(), let limited = SQLLineIndex(view.string).truncated(view.string) {
+            let text = view.string
+            let index = SQLLineIndex(text)
+            if !applyingLimit, !view.hasMarkedText(), let limited = index.truncated(text) {
                 applyLimitedText(limited, caret: view.selectedRange().location, in: view)
                 return
             }
-            parent.text = view.string
-            highlight(view)
+            parent.text = text
+            updateLineIndex(index, for: text, in: view)
             updateSelection(view)
-            view.enclosingScrollView?.verticalRulerView?.needsDisplay = true
             dismissCompletion()
         }
         func textViewDidChangeSelection(_ notification: Notification) {
@@ -238,6 +264,7 @@ struct SQLTextEditor: NSViewRepresentable {
 
         func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
             guard !applyingLimit, !textView.hasMarkedText(), let replacementString else { return true }
+            guard replacementString.utf16.count >= SQLLineIndex.maximumLines - lineIndex.count else { return true }
             let candidate = (textView.string as NSString).replacingCharacters(in: affectedCharRange, with: replacementString)
             guard let limited = SQLLineIndex(candidate).truncated(candidate) else { return true }
             applyLimitedText(limited, caret: affectedCharRange.location + (replacementString as NSString).length, in: textView)
@@ -406,43 +433,10 @@ struct SQLTextEditor: NSViewRepresentable {
             if parent.selection != selected { parent.selection = selected }
             if parent.cursorLocation != range.location { parent.cursorLocation = range.location }
         }
-        func highlight(_ view: NSTextView) {
-            let text = view.string
-            let index = SQLLineIndex(text)
+        private func updateLineIndex(_ index: SQLLineIndex, for text: String, in view: NSTextView) {
+            lineIndex = index
             (view.enclosingScrollView?.verticalRulerView as? LineNumberRuler)?.update(index)
-            view.typingAttributes = [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular), .foregroundColor: NSColor(Theme.editorText)]
-            view.layoutManager?.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSRange(location: 0, length: index.length))
-            highlightWork?.cancel()
-            highlightTask?.cancel()
-            syntaxMatches = nil
-            let id = UUID()
-            highlightID = id
-            let rules = syntaxRules
-            let work = DispatchWorkItem { [weak self, weak view] in
-                self?.highlightTask = Task.detached(priority: .userInitiated) { [weak self, weak view] in
-                    guard let matches = SQLSyntaxHighlighter.matches(in: text, rules: rules, cancelled: { Task.isCancelled }) else { return }
-                    await MainActor.run { [weak self, weak view] in
-                        guard let self, let view, self.highlightID == id, view.string == text else { return }
-                        self.syntaxMatches = matches
-                        self.highlightVisibleText(view)
-                    }
-                }
-            }
-            highlightWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
-        }
-
-        private func highlightVisibleText(_ view: NSTextView) {
-            guard let matches = syntaxMatches, let layout = view.layoutManager, let container = view.textContainer else { return }
-            let bounds = view.visibleRect.offsetBy(dx: -view.textContainerInset.width, dy: -view.textContainerInset.height)
-            let glyphs = layout.glyphRange(forBoundingRect: bounds, in: container)
-            let range = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-            layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
-            for (rule, ranges) in zip(syntaxRules, matches.rules) {
-                for match in SQLSyntaxHighlighter.visibleMatches(ranges, in: range) {
-                    layout.addTemporaryAttribute(.foregroundColor, value: rule.color, forCharacterRange: NSIntersectionRange(match, range))
-                }
-            }
+            syntaxHighlighting?.schedule(text: text, index: index)
         }
     }
 }

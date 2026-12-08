@@ -66,7 +66,7 @@ struct ConsoleView: View {
                 IconButton(icon: "arrow.uturn.backward", help: "Roll back changes") { Task { await store.transaction(commit: false) } }.disabled(!store.canUseTransactions)
                 CapsuleTag(text: store.connection?.kind == .mongodb ? "IMMEDIATE WRITES" : "MANUAL COMMIT", color: store.connection?.kind == .mongodb ? "peach" : "mint").padding(.leading, 3)
             }.padding(.horizontal, 16).frame(height: 54)
-            SQLTextEditor(text: $store.query, selection: $store.selectedSQL, cursorLocation: $store.cursorLocation, tables: store.tables, connectionKind: store.connection?.kind ?? .oracle, focusRequest: store.editorFocusRequest, findRequest: findRequest, completionContextID: store.selectedID, loadMongoFields: { await store.mongoFields(in: $0) })
+            SQLTextEditor(text: $store.query, selection: $store.selectedSQL, cursorLocation: $store.cursorLocation, tables: store.tables, connectionKind: store.connection?.kind ?? .oracle, focusRequest: store.editorFocusRequest, findRequest: findRequest, completionContextID: store.selectedID, agentConsoleAppends: store.agentConsoleAppends.eraseToAnyPublisher(), loadMongoFields: { await store.mongoFields(in: $0) })
             HStack(spacing: 5) {
                 Image(systemName: "info.circle").font(.system(size: 9))
                 Text(store.selectedSQL.isEmpty ? (store.sqlToRun.isEmpty ? "Place the cursor in or after a SQL statement" : "Statement at or before cursor will run · ⌘↵") : "Only selected SQL will run · ⌘↵")
